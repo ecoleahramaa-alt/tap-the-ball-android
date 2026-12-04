@@ -1,0 +1,119 @@
+name: Step Counter signed release (original ScanFood key)
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Unused Play versionCode; 5 if 4 is the highest across all tracks"
+        required: true
+        default: "5"
+        type: string
+      upload_cert_sha256:
+        description: "SHA-256 of the existing Play upload key certificate"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: step-counter-signed-release
+  cancel-in-progress: false
+jobs:
+  signed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PLAY_VERSION_CODE: ${{ inputs.version_code }}
+      PLAY_VERSION_NAME: "1.0.4"
+      SOURCE_REPO: ecoleahramaa-alt/Bmi-calculator
+      SOURCE_SHA: d16f0846bc3ffe7c241aaa5d0969541dcb8f977e
+    steps:
+      - name: Check configuration
+        env:
+          PRIVATE_TOKEN: ${{ secrets.STEP_COUNTER_RELEASE_TOKEN }}
+          EXPECTED_SHA256: ${{ inputs.upload_cert_sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "$PRIVATE_TOKEN" || { echo "::error::Add STEP_COUNTER_RELEASE_TOKEN for the private Bmi-calculator repository."; exit 1; }
+          [[ "$PLAY_VERSION_CODE" =~ ^[1-9][0-9]*$ ]] && test "$PLAY_VERSION_CODE" -ge 5 && test "$PLAY_VERSION_CODE" -le 2100000000
+          expected="$(printf '%s' "$EXPECTED_SHA256" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+          [[ "$expected" =~ ^[A-F0-9]{64}$ ]] || { echo "::error::Enter the upload key certificate SHA-256 from Play Console."; exit 1; }
+      - name: Checkout pinned private Step Counter source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_SHA }}
+          token: ${{ secrets.STEP_COUNTER_RELEASE_TOKEN }}
+          persist-credentials: false
+          path: step-counter
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '27'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.3'
+          cache-disabled: true
+      - name: Configure Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-37.1" "build-tools;37.0.0"
+      - name: Verify original ScanFood upload keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_SHA256: ${{ inputs.upload_cert_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEYSTORE_B64" && test -n "$ANDROID_KEYSTORE_PASSWORD" && test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD" || { echo "::error::Original ScanFood signing secrets are incomplete."; exit 1; }
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/step-upload.jks"
+          keytool -exportcert -keystore "$RUNNER_TEMP/step-upload.jks" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD > "$RUNNER_TEMP/step-upload.der"
+          expected="$(printf '%s' "$EXPECTED_SHA256" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+          actual="$(sha256sum "$RUNNER_TEMP/step-upload.der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
+          test "$actual" = "$expected" || { echo "::error::Original keystore does not match the Play upload certificate."; exit 1; }
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/step-upload.jks" >> "$GITHUB_ENV"
+      - name: Build private signed APK and AAB
+        working-directory: step-counter
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Do not print private source paths, build diagnostics or configuration in the public repository's logs.
+          if ! gradle --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleRelease :app:bundleRelease > "$RUNNER_TEMP/step-build.log" 2>&1; then
+            echo "::error::Private build or lint failed. Run Android CI in Bmi-calculator for private debug diagnostics."
+            exit 1
+          fi
+          echo "Signed build and release lint completed."
+      - name: Verify APK and AAB certificates
+        working-directory: step-counter
+        env:
+          EXPECTED_SHA256: ${{ inputs.upload_cert_sha256 }}
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          aab=app/build/outputs/bundle/release/app-release.aab
+          mapping=app/build/outputs/mapping/release/mapping.txt
+          test -s "$apk" && test -s "$aab" && test -s "$mapping"
+          expected="$(printf '%s' "$EXPECTED_SHA256" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+          apk_cert="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/{print $2}' | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+          test "$apk_cert" = "$expected"
+          jarsigner -verify "$aab" > "$RUNNER_TEMP/step-aab-verify.log" 2>&1
+          aab_cert="$(keytool -printcert -jarfile "$aab" -rfc | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+          test "$aab_cert" = "$expected"
+          echo "Both signed files match the original Play upload certificate."
+      - name: Publish exclusively to private Step Counter releases
+        working-directory: step-counter
+        env:
+          GH_TOKEN: ${{ secrets.STEP_COUNTER_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh repo view "$SOURCE_REPO" --json isPrivate --jq '.isPrivate')" = true
+          tag="step-signed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab app/build/outputs/mapping/release/mapping.txt --repo "$SOURCE_REPO" --target "$SOURCE_SHA" --prerelease --title "Step Counter signed 1.0.4 (code ${PLAY_VERSION_CODE})" --notes "Original ScanFood upload certificate verified. Private testing; no automatic Google Play publication." > "$RUNNER_TEMP/step-release.log" 2>&1
+          echo "Signed files published in the private repository."
+      - name: Remove temporary signing material and private logs
+        if: always()
+        run: rm -f "$RUNNER_TEMP/step-upload.jks" "$RUNNER_TEMP/step-upload.der" "$RUNNER_TEMP/step-build.log" "$RUNNER_TEMP/step-aab-verify.log" "$RUNNER_TEMP/step-release.log"
