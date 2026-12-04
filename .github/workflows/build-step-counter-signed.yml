@@ -72,7 +72,7 @@ jobs:
           keytool -exportcert -keystore "$RUNNER_TEMP/step-upload.jks" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD > "$RUNNER_TEMP/step-upload.der"
           expected="$(printf '%s' "$EXPECTED_SHA256" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
           actual="$(sha256sum "$RUNNER_TEMP/step-upload.der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
-          test "$actual" = "$expected" || { echo "::error::Original keystore does not match the Play upload certificate."; exit 1; }
+          test "$actual" = "$expected" || { echo "::error::Original keystore does not match the Play upload certificate."; echo "Stored upload certificate SHA-256: $actual"; echo "Expected Play upload certificate SHA-256: $expected"; exit 1; }
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/step-upload.jks" >> "$GITHUB_ENV"
       - name: Build private signed APK and AAB
         working-directory: step-counter
