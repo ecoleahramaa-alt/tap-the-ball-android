@@ -97,14 +97,76 @@ jobs:
           apk=app/build/outputs/apk/release/app-release.apk
           aab=app/build/outputs/bundle/release/app-release.aab
           mapping=app/build/outputs/mapping/release/mapping.txt
-          test -s "$apk" && test -s "$aab" && test -s "$mapping"
+          test -s "$apk" || { echo "::error::APK missing"; exit 1; }
+          test -s "$aab" || { echo "::error::AAB missing"; exit 1; }
+          test -s "$mapping" || { echo "::error::R8 mapping missing"; exit 1; }
           expected="$(printf '%s' "$EXPECTED_SHA256" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
-          apk_cert="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/{print $2}' | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
-          test "$apk_cert" = "$expected"
-          jarsigner -verify "$aab" > "$RUNNER_TEMP/step-aab-verify.log" 2>&1
-          aab_cert="$(keytool -printcert -jarfile "$aab" -rfc | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
-          test "$aab_cert" = "$expected"
-          echo "Both signed files match the original Play upload certificate."
+          # Verify cryptographic signatures and read the actual X.509 signer certificates directly.
+          # Do not depend on localized or version-specific command-line output parsing.
+          cat > "$RUNNER_TEMP/VerifySigned.java" <<'JAVA'
+          import com.android.apksig.ApkVerifier;
+          import java.io.*;
+          import java.security.*;
+          import java.security.cert.Certificate;
+          import java.util.*;
+          import java.util.jar.*;
+          public class VerifySigned {
+              static String fingerprint(Certificate cert) throws Exception {
+                  return HexFormat.of().withUpperCase().formatHex(MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+              }
+              static void check(Certificate cert, String expected, String kind) throws Exception {
+                  String actual = fingerprint(cert);
+                  System.out.println(kind + " signer SHA-256: " + actual);
+                  if (!actual.equals(expected)) throw new SecurityException(kind + " signer differs from the confirmed upload certificate");
+              }
+              public static void main(String[] args) throws Exception {
+                  String expected = args[2];
+                  var result = new ApkVerifier.Builder(new File(args[0])).build().verify();
+                  if (!result.isVerified()) throw new SecurityException("APK cryptographic verification failed");
+                  var signers = result.getSignerCertificates();
+                  if (signers.size() != 1) throw new SecurityException("Expected exactly one APK signer");
+                  check(signers.get(0), expected, "APK");
+                  int signedEntries = 0;
+                  Set<String> fingerprints = new HashSet<>();
+                  try (JarFile jar = new JarFile(args[1], true)) {
+                      var entries = jar.entries();
+                      while (entries.hasMoreElements()) {
+                          JarEntry entry = entries.nextElement();
+                          if (entry.isDirectory()) continue;
+                          String name = entry.getName().toUpperCase(Locale.ROOT);
+                          if (name.equals("META-INF/MANIFEST.MF") || name.matches("META-INF/[^/]+\\.(SF|RSA|DSA|EC)") || name.matches("META-INF/SIG-[^/]+")) continue;
+                          try (InputStream in = jar.getInputStream(entry)) {
+                              in.transferTo(OutputStream.nullOutputStream());
+                          }
+                          CodeSigner[] entrySigners = entry.getCodeSigners();
+                          if (entrySigners == null || entrySigners.length != 1) throw new SecurityException("AAB contains an unsigned or multiply signed payload entry");
+                          Certificate cert = entrySigners[0].getSignerCertPath().getCertificates().get(0);
+                          String actual = fingerprint(cert);
+                          if (fingerprints.add(actual)) check(cert, expected, "AAB");
+                          if (!actual.equals(expected)) throw new SecurityException("AAB payload signer mismatch");
+                          signedEntries++;
+                      }
+                  }
+                  if (signedEntries == 0 || fingerprints.size() != 1) throw new SecurityException("No verified AAB payload");
+                  System.out.println("Both signed files match the original Play upload certificate.");
+              }
+          }
+          JAVA
+          java --enable-native-access=ALL-UNNAMED --class-path "$ANDROID_HOME/build-tools/37.0.0/lib/apksigner.jar" "$RUNNER_TEMP/VerifySigned.java" "$apk" "$aab" "$expected" > "$RUNNER_TEMP/step-verify.log" 2>&1 || {
+            # Only print public fingerprints and fixed verification failure messages.
+            grep -E '^(APK|AAB) signer SHA-256: [0-9A-F]{64}$' "$RUNNER_TEMP/step-verify.log" || true
+            if grep -q 'signer differs\|signer mismatch' "$RUNNER_TEMP/step-verify.log"; then
+              echo "::error::Verified file signer differs from confirmed Play upload key."
+            elif grep -q 'unsigned or multiply signed\|No verified AAB payload' "$RUNNER_TEMP/step-verify.log"; then
+              echo "::error::AAB payload signature verification failed."
+            elif grep -q 'APK cryptographic verification failed\|Expected exactly one APK signer' "$RUNNER_TEMP/step-verify.log"; then
+              echo "::error::APK signature verification failed."
+            else
+              echo "::error::Certificate verifier execution failed; see private diagnostic category."
+            fi
+            exit 1
+          }
+          grep -E '^(APK|AAB) signer SHA-256: [0-9A-F]{64}$|^Both signed files match the original Play upload certificate\.$' "$RUNNER_TEMP/step-verify.log"
       - name: Publish exclusively to private Step Counter releases
         working-directory: step-counter
         env:
@@ -133,10 +195,15 @@ jobs:
           lint=sorted(set(re.findall(r"Error: [^\n]*?\[([A-Za-z0-9_]+)(?: from [^\]]+)?\]",text)))
           compiler=sorted(set(re.findall(r"^e: .*?\.kt:(\d+):(\d+)",text,re.M)))
           counts=re.findall(r"Lint found \d+ errors?(?: and |, )\d+ warnings?",text)
-          report=["Failed tasks: "+(", ".join(tasks) or "unknown"),"Lint rules: "+(", ".join(lint) or "none detected"),"Kotlin error positions: "+(", ".join(":".join(x) for x in compiler) or "none detected")]+counts[:2]
+          verify_log=Path(os.environ["RUNNER_TEMP"])/"step-verify.log"
+          verify_category=""
+          if verify_log.exists():
+              vt=verify_log.read_text(errors="replace")
+              verify_category="Verifier error types: "+(", ".join(sorted(set(re.findall(r"\\b(?:[A-Za-z]+(?:Exception|Error))\\b",vt)))) or "none detected")
+          report=["Failed tasks: "+(", ".join(tasks) or "unknown"),"Lint rules: "+(", ".join(lint) or "none detected"),"Kotlin error positions: "+(", ".join(":".join(x) for x in compiler) or "none detected")]+counts[:2]+([verify_category] if verify_category else [])
           Path(os.environ["RUNNER_TEMP"],"step-diagnostic.txt").write_text("\n".join(report))
           PY
           gh release create "step-diagnostic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --repo "$SOURCE_REPO" --target "$SOURCE_SHA" --draft --title "Private signed build diagnostics #${GITHUB_RUN_NUMBER}" --notes-file "$RUNNER_TEMP/step-diagnostic.txt" >/dev/null
       - name: Remove temporary signing material and private logs
         if: always()
-        run: rm -f "$RUNNER_TEMP/step-diagnostic.txt" "$RUNNER_TEMP/step-upload.jks" "$RUNNER_TEMP/step-upload.der" "$RUNNER_TEMP/step-build.log" "$RUNNER_TEMP/step-aab-verify.log" "$RUNNER_TEMP/step-release.log"
+        run: rm -f "$RUNNER_TEMP/VerifySigned.java" "$RUNNER_TEMP/step-verify.log" "$RUNNER_TEMP/step-diagnostic.txt" "$RUNNER_TEMP/step-upload.jks" "$RUNNER_TEMP/step-upload.der" "$RUNNER_TEMP/step-build.log" "$RUNNER_TEMP/step-aab-verify.log" "$RUNNER_TEMP/step-release.log"
