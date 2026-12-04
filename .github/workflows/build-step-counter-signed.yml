@@ -25,7 +25,7 @@ jobs:
       PLAY_VERSION_CODE: ${{ inputs.version_code }}
       PLAY_VERSION_NAME: "1.0.4"
       SOURCE_REPO: ecoleahramaa-alt/Bmi-calculator
-      SOURCE_SHA: c6410a12ebfe2b9d26f71d5881485f7be632b59d
+      SOURCE_SHA: 506ba3e6db50b8d2661e360f3483c41018038d2d
     steps:
       - name: Check configuration
         env:
