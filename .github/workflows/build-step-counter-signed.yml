@@ -25,7 +25,7 @@ jobs:
       PLAY_VERSION_CODE: ${{ inputs.version_code }}
       PLAY_VERSION_NAME: "1.0.4"
       SOURCE_REPO: ecoleahramaa-alt/Bmi-calculator
-      SOURCE_SHA: d16f0846bc3ffe7c241aaa5d0969541dcb8f977e
+      SOURCE_SHA: c6410a12ebfe2b9d26f71d5881485f7be632b59d
     steps:
       - name: Check configuration
         env:
@@ -115,6 +115,28 @@ jobs:
           tag="step-signed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab app/build/outputs/mapping/release/mapping.txt --repo "$SOURCE_REPO" --target "$SOURCE_SHA" --prerelease --title "Step Counter signed 1.0.4 (code ${PLAY_VERSION_CODE})" --notes "Original ScanFood upload certificate verified. Private testing; no automatic Google Play publication." > "$RUNNER_TEMP/step-release.log" 2>&1
           echo "Signed files published in the private repository."
+      - name: Record sanitized diagnostics in private repository
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.STEP_COUNTER_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -f "$RUNNER_TEMP/step-build.log" || exit 0
+          test "$(gh repo view "$SOURCE_REPO" --json isPrivate --jq '.isPrivate')" = true
+          # Only report failed task names, compiler/lint issue types, and failure categories.
+          python3 - <<'PY'
+          import os,re
+          from pathlib import Path
+          log=Path(os.environ["RUNNER_TEMP"])/"step-build.log"
+          text=log.read_text(errors="replace")
+          tasks=sorted(set(re.findall(r"(?:> Task |Execution failed for task ')(:[A-Za-z0-9_:-]+)(?: FAILED|')",text)))
+          lint=sorted(set(re.findall(r"Error: [^\n]*?\[([A-Za-z0-9_]+)(?: from [^\]]+)?\]",text)))
+          compiler=sorted(set(re.findall(r"^e: .*?\.kt:(\d+):(\d+)",text,re.M)))
+          counts=re.findall(r"Lint found \d+ errors?(?: and |, )\d+ warnings?",text)
+          report=["Failed tasks: "+(", ".join(tasks) or "unknown"),"Lint rules: "+(", ".join(lint) or "none detected"),"Kotlin error positions: "+(", ".join(":".join(x) for x in compiler) or "none detected")]+counts[:2]
+          Path(os.environ["RUNNER_TEMP"],"step-diagnostic.txt").write_text("\n".join(report))
+          PY
+          gh release create "step-diagnostic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --repo "$SOURCE_REPO" --target "$SOURCE_SHA" --draft --title "Private signed build diagnostics #${GITHUB_RUN_NUMBER}" --notes-file "$RUNNER_TEMP/step-diagnostic.txt" >/dev/null
       - name: Remove temporary signing material and private logs
         if: always()
-        run: rm -f "$RUNNER_TEMP/step-upload.jks" "$RUNNER_TEMP/step-upload.der" "$RUNNER_TEMP/step-build.log" "$RUNNER_TEMP/step-aab-verify.log" "$RUNNER_TEMP/step-release.log"
+        run: rm -f "$RUNNER_TEMP/step-diagnostic.txt" "$RUNNER_TEMP/step-upload.jks" "$RUNNER_TEMP/step-upload.der" "$RUNNER_TEMP/step-build.log" "$RUNNER_TEMP/step-aab-verify.log" "$RUNNER_TEMP/step-release.log"
