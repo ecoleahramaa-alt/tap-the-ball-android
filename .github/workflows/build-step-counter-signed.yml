@@ -10,6 +10,7 @@ on:
       upload_cert_sha256:
         description: "SHA-256 of the existing Play upload key certificate"
         required: true
+        default: "CC:CB:88:2C:CC:B3:53:60:E5:16:95:E0:7B:30:F0:0C:DC:99:40:B7:0F:6B:3F:C4:DF:7D:04:30:67:EA:07:35"
         type: string
 permissions:
   contents: read
