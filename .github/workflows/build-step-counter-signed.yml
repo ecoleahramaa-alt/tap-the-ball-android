@@ -88,6 +88,43 @@ jobs:
             exit 1
           fi
           echo "Signed build and release lint completed."
+      - name: Verify embedded R8 mapping
+        working-directory: step-counter
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, BadZipFile
+          from hashlib import sha256
+          aab = Path("app/build/outputs/bundle/release/app-release.aab")
+          mapping = Path("app/build/outputs/mapping/release/mapping.txt")
+          entry = "BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"
+          def fail(reason):
+              print("::error::" + reason)
+              raise SystemExit(1)
+          if not aab.is_file() or not mapping.is_file() or mapping.stat().st_size == 0:
+              fail("AAB or nonempty R8 mapping missing.")
+          try:
+              with ZipFile(aab) as bundle:
+                  entries = [info for info in bundle.infolist() if info.filename == entry]
+                  if len(entries) != 1 or entries[0].file_size == 0:
+                      fail("Expected exactly one nonempty embedded ProGuard mapping in AAB metadata.")
+                  if entries[0].file_size != mapping.stat().st_size:
+                      fail("Embedded mapping size differs from generated R8 mapping.")
+                  embedded = sha256()
+                  with bundle.open(entries[0]) as data:
+                      for chunk in iter(lambda: data.read(1024 * 1024), b""):
+                          embedded.update(chunk)
+                  generated = sha256()
+                  with mapping.open("rb") as data:
+                      for chunk in iter(lambda: data.read(1024 * 1024), b""):
+                          generated.update(chunk)
+                  if embedded.digest() != generated.digest():
+                      fail("Embedded mapping does not match this build's R8 mapping.")
+          except (BadZipFile, OSError, RuntimeError):
+              fail("Cannot verify AAB mapping metadata.")
+          print("Embedded R8 mapping verified: exact SHA-256 match with generated mapping.txt.")
+          PY
       - name: Verify APK and AAB certificates
         working-directory: step-counter
         env:
@@ -175,7 +212,7 @@ jobs:
           set -euo pipefail
           test "$(gh repo view "$SOURCE_REPO" --json isPrivate --jq '.isPrivate')" = true
           tag="step-signed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab app/build/outputs/mapping/release/mapping.txt --repo "$SOURCE_REPO" --target "$SOURCE_SHA" --prerelease --title "Step Counter signed 1.0.4 (code ${PLAY_VERSION_CODE})" --notes "Original ScanFood upload certificate verified. Private testing; no automatic Google Play publication." > "$RUNNER_TEMP/step-release.log" 2>&1
+          gh release create "$tag" app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab app/build/outputs/mapping/release/mapping.txt --repo "$SOURCE_REPO" --target "$SOURCE_SHA" --prerelease --title "Step Counter signed 1.0.4 (code ${PLAY_VERSION_CODE})" --notes "Original ScanFood upload certificate and embedded R8 mapping verified. Separate matching mapping.txt included. Private testing; no automatic Google Play publication." > "$RUNNER_TEMP/step-release.log" 2>&1
           echo "Signed files published in the private repository."
       - name: Record sanitized diagnostics in private repository
         if: failure()
