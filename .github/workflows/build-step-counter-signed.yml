@@ -94,7 +94,20 @@ jobs:
           set -euo pipefail
           apk=app/build/outputs/apk/release/app-release.apk
           "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$apk" > "$RUNNER_TEMP/step-badging.txt"
-          grep -Fx "sdkVersion:'24'" "$RUNNER_TEMP/step-badging.txt" >/dev/null || { echo "::error::APK minimum SDK is not 24."; exit 1; }
+          # AAPT2 renamed sdkVersion to minSdkVersion. Accept both output formats.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          badging=(Path(os.environ["RUNNER_TEMP"])/"step-badging.txt").read_text()
+          values=re.findall(r"(?m)^\s*(?:minSdkVersion|sdkVersion):\s*'([0-9]+)'\s*$",badging)
+          if not values:
+              print("::error::AAPT2 did not report the APK minimum SDK.")
+              raise SystemExit(1)
+          if set(values)!={"24"}:
+              print("::error::APK minimum SDK differs from 24; reported: "+", ".join(sorted(set(values))))
+              raise SystemExit(1)
+          print("APK minimum SDK verified: 24.")
+          PY
           python3 - <<'PY'
           from pathlib import Path
           from zipfile import ZipFile
@@ -128,7 +141,7 @@ jobs:
               else:
                   print("Native symbol metadata inspected.")
           report.append("APK badging (device filters):")
-          report.extend(x for x in (root/"step-badging.txt").read_text().splitlines() if x.startswith(("sdkVersion:", "targetSdkVersion:", "uses-feature", "supports-screens:", "native-code:", "supports-gl-texture:")))
+          report.extend(x for x in (root/"step-badging.txt").read_text().splitlines() if x.startswith(("minSdkVersion:", "sdkVersion:", "targetSdkVersion:", "uses-feature", "supports-screens:", "native-code:", "supports-gl-texture:")))
           (root/"step-compatibility.txt").write_text("\n".join(report)+"\n")
           PY
       - name: Verify embedded R8 mapping
